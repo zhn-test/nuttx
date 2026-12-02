@@ -1,0 +1,82 @@
+# Verification only: reproduce the kbin/Make.dep race in PROTECTED/KERNEL
+# builds and check tools/LibTargets.mk "wait for pass1dep" fix.
+name: libtargets-race
+
+on:
+  push:
+    branches: [test/libtargets-race]
+  workflow_dispatch:
+
+env:
+  NUTTX_SHA: db260e95                 # apache/nuttx master used for the test
+  ITERATIONS: 12
+  JOBS: 32
+
+jobs:
+  race:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [base, fix]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    container: ghcr.io/apache/nuttx/apache-nuttx-ci-linux:latest
+    steps:
+      - name: Checkout nuttx and apps
+        run: |
+          set -e
+          git config --global --add safe.directory '*'
+          git clone -q https://github.com/apache/nuttx.git nuttx
+          git -C nuttx checkout -q "$NUTTX_SHA"
+          git clone -q --depth=1 https://github.com/apache/nuttx-apps.git apps
+          git -C nuttx log -1 --format='nuttx %H %cd'
+          git -C apps log -1 --format='apps  %H %cd'
+
+      - name: Apply fix
+        if: matrix.variant == 'fix'
+        run: |
+          set -e
+          cd nuttx
+          sed -i -E 's/^((libs\$\(DELIM\)libc\$\(DELIM\)libkc|libs\$\(DELIM\)libm\$\(DELIM\)libkm|libs\$\(DELIM\)libnx\$\(DELIM\)libknx|mm\$\(DELIM\)libkmm|syscall\$\(DELIM\)libstubs)\$\(LIBEXT\)): pass2dep$/\1: pass1dep pass2dep/' tools/LibTargets.mk
+          git diff --stat
+          test "$(git diff | grep -c '^+.*pass1dep pass2dep')" = 5
+
+      - name: Build loop
+        shell: bash
+        run: |
+          set +e
+          cd nuttx
+          mkdir -p ../out
+          echo "nproc=$(nproc) mem=$(free -g | awk '/Mem/{print $2}')G"
+          for cfg in lc823450-xgevk:krndis imxrt1060-evk:knsh icicle:knsh; do
+            for i in $(seq 1 "$ITERATIONS"); do
+              make distclean > /dev/null 2>&1
+              ./tools/configure.sh -l "$cfg" > /dev/null 2>&1 || { echo "configure failed $cfg"; continue; }
+              start=$(date +%s)
+              make -j"$JOBS" > ../out/build.log 2>&1
+              rc=$?
+              dur=$(( $(date +%s) - start ))
+              trunc=$(grep -cE "No rule to make target '[^']*', needed by 'kbin/" ../out/build.log)
+              echo "$cfg iter=$i rc=$rc trunc=$trunc dur=${dur}s" | tee -a ../out/summary.txt
+              if [ "$rc" != 0 ]; then
+                cp ../out/build.log "../out/fail-${cfg//:/_}-$i.log"
+              fi
+            done
+          done
+          exit 0
+
+      - name: Summary
+        if: always()
+        shell: bash
+        run: |
+          s=out/summary.txt
+          total=$(wc -l < $s); fail=$(grep -c ' rc=[1-9]' $s); trunc=$(grep -c ' trunc=[1-9]' $s)
+          echo "variant=${{ matrix.variant }} shard=${{ matrix.shard }} builds=$total failed=$fail kbin_truncation=$trunc" | tee -a "$GITHUB_STEP_SUMMARY"
+          cat $s >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: race-${{ matrix.variant }}-${{ matrix.shard }}
+          path: out/
