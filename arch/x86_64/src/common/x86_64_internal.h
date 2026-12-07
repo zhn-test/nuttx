@@ -320,6 +320,7 @@ void x86_64_decodeirq(uint64_t *regs);
 void weak_function x86_64_dmainitialize(void);
 #endif
 void x86_64_fullcontextrestore(uint64_t *restoreregs) noreturn_function;
+void x86_64_restore_unlocked(struct tcb_s *tcb) noreturn_function;
 void x86_64_switchcontext(uint64_t *saveregs, uint64_t *restoreregs);
 void x86_64_sigdeliver(void);
 void x86_64_lowputc(char ch);
