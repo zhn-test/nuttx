@@ -1,0 +1,68 @@
+# Verification only: boot qemu-intel64:citest_smp repeatedly and run ostest,
+# on apache/nuttx master (base) and with the x86_64 outgoing stack fix (fix).
+name: intel64-ostest-repro
+
+on:
+  push:
+    branches: [test/intel64-ostest-repro]
+  workflow_dispatch:
+
+env:
+  NUTTX_BASE: 98caa8853d7d148418c0495530ddef84d24c4ed9   # apache/nuttx master
+  NUTTX_FIX: 58f7121faa98c62495aa1e30d26b8321ce4c01e3    # base + fix (zhn-test/nuttx x86_64-outgoing-stack)
+  ITERATIONS: 60
+  OSTEST_TIMEOUT: 900
+  MAXFAIL: 5
+
+jobs:
+  ostest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [base, fix]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    container: ghcr.io/apache/nuttx/apache-nuttx-ci-linux:latest
+    steps:
+      - name: Checkout
+        run: |
+          set -e
+          git config --global --add safe.directory '*'
+          git clone -q https://github.com/zhn-test/nuttx.git nuttx
+          if [ "${{ matrix.variant }}" = fix ]; then sha=$NUTTX_FIX; else sha=$NUTTX_BASE; fi
+          git -C nuttx checkout -q "$sha"
+          git -C nuttx show -q --format='nuttx %H %s' HEAD
+          git -C nuttx show origin/test/intel64-ostest-repro:.github/repro/repro.py > repro.py
+          git clone -q --depth=1 https://github.com/apache/nuttx-apps.git apps
+          git -C apps log -1 --format='apps  %H %s'
+
+      - name: Build
+        run: |
+          set -e
+          cd nuttx
+          ./tools/configure.sh -l qemu-intel64:citest_smp
+          make -j$(nproc) > ../build.log 2>&1 || { tail -60 ../build.log; exit 1; }
+          grep -E '^CONFIG_SMP=|^CONFIG_SMP_NCPUS=|^CONFIG_DEBUG_NOOPT=' .config
+
+      - name: Run ostest
+        shell: bash
+        run: |
+          mkdir -p out
+          echo "nproc=$(nproc) $(qemu-system-x86_64 --version | head -1)"
+          QEMU_SMP=4 MAXFAIL=$MAXFAIL python3 repro.py $PWD/nuttx/nuttx $PWD/out $ITERATIONS $OSTEST_TIMEOUT
+          cp nuttx/nuttx nuttx/System.map out/ 2>/dev/null || true
+
+      - name: Summary
+        if: always()
+        shell: bash
+        run: |
+          s=out/summary.txt
+          echo "variant=${{ matrix.variant }} shard=${{ matrix.shard }} $(tail -1 $s)" | tee -a "$GITHUB_STEP_SUMMARY"
+          grep -v ' result=pass ' $s >> "$GITHUB_STEP_SUMMARY" || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ostest-${{ matrix.variant }}-${{ matrix.shard }}
+          path: out/
